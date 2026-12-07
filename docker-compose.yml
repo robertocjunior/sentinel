@@ -1,0 +1,22 @@
+services:
+  sentinel:
+    image: ghcr.io/robertocjunior/sentinel:latest
+    # Para buildar localmente em vez de baixar do GHCR, descomente:
+    # build: .
+    container_name: sentinel
+    restart: unless-stopped
+    ports:
+      - "${SSH_HOST_PORT:-2222}:2222"
+    environment:
+      SSH_HOST: "0.0.0.0"
+      SSH_PORT: "2222"
+      DATA_DIR: "/data"
+      SENTINEL_LANG: "pt-BR"
+      # Opcional: defina uma chave mestra de 64 caracteres hex (32 bytes) para criptografia AES-256-GCM.
+      # Se omitida, uma chave unica e gerada automaticamente em /data/master.key (0600).
+      # SENTINEL_MASTER_KEY: ""
+    volumes:
+      - sentinel-data:/data
+
+volumes:
+  sentinel-data:

@@ -1,0 +1,19 @@
+# Build artifacts
+dist/
+sentinel
+
+# Local runtime data (SQLite, master key & SSH host keys)
+data/
+*.db
+*.db-shm
+*.db-wal
+master.key
+host_key
+host_key.pub
+
+# Environment & IDE
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
