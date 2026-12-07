@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/robertocjunior/sentinel/internal/auth"
 	"github.com/robertocjunior/sentinel/internal/i18n"
 	"github.com/robertocjunior/sentinel/internal/ui"
 )
@@ -12,10 +13,16 @@ import (
 func (m Model) View() string {
 	var content string
 	switch m.mode {
+	case viewBootstrap:
+		content = m.viewBootstrap()
+	case viewLogin:
+		content = m.viewLogin()
 	case viewSetup:
 		content = m.viewSetup()
 	case viewPicker:
 		content = m.viewPicker()
+	case viewAdmin:
+		content = m.viewAdmin()
 	default:
 		content = m.viewMain()
 	}
@@ -46,17 +53,38 @@ func (m Model) viewMain() string {
 		frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋", "⠙"}
 		spin = " " + m.theme.GoodStyle.Render(frames[m.animFrame%len(frames)])
 	}
-	header := m.theme.Title.Render(" "+i18n.T("app.title")+" ") + spin + r.NewStyle().Foreground(lipgloss.Color("#CCCCCC")).Render(ui.Truncate(scopeInfo, max(m.width-16, 10)))
+	userTag := ""
+	if m.principal != nil {
+		role := strings.Join(m.principal.GroupNames, ",")
+		if m.principal.IsAdmin {
+			role = "ADMIN"
+		} else if role == "" {
+			role = "-"
+		}
+		userTag = fmt.Sprintf("  [%s • %s]", ui.Sanitize(m.principal.Username), ui.Sanitize(role))
+	}
+	header := m.theme.Title.Render(" "+i18n.T("app.title")+" ") + spin +
+		r.NewStyle().Foreground(lipgloss.Color("#CCCCCC")).Render(ui.Truncate(scopeInfo+userTag, max(m.width-16, 10)))
 
-	// 2. Action toolbar (clickable via bubblezone)
+	// 2. Action toolbar (clickable via bubblezone, permission-aware)
+	btnSt := func(perm string, on lipgloss.Style) lipgloss.Style {
+		if m.principal.Can(perm) {
+			return on
+		}
+		return m.theme.ButtonOff
+	}
 	toolbar := " " +
-		m.zones.Mark("btn-start", m.theme.Button.Render(" ▶ "+i18n.T("btn.start")+" ")) + " " +
-		m.zones.Mark("btn-stop", m.theme.ButtonErr.Render(" ■ "+i18n.T("btn.stop")+" ")) + " " +
-		m.zones.Mark("btn-restart", m.theme.ButtonPri.Render(" ↻ "+i18n.T("btn.restart")+" ")) + " " +
-		m.zones.Mark("btn-pick", m.theme.ButtonPri.Render(" ⚙ "+i18n.T("btn.services")+" ")) + " " +
+		m.zones.Mark("btn-start", btnSt(auth.PermServiceStart, m.theme.Button).Render(" ▶ "+i18n.T("btn.start")+" ")) + " " +
+		m.zones.Mark("btn-stop", btnSt(auth.PermServiceStop, m.theme.ButtonErr).Render(" ■ "+i18n.T("btn.stop")+" ")) + " " +
+		m.zones.Mark("btn-restart", btnSt(auth.PermServiceRestart, m.theme.ButtonPri).Render(" ↻ "+i18n.T("btn.restart")+" ")) + " " +
+		m.zones.Mark("btn-pick", btnSt(auth.PermConfigServices, m.theme.ButtonPri).Render(" ⚙ "+i18n.T("btn.services")+" ")) + " " +
 		m.zones.Mark("btn-refresh", m.theme.ButtonOff.Render(" ⟳ "+i18n.T("btn.refresh")+" ")) + " " +
-		m.zones.Mark("btn-filter", m.theme.ButtonOff.Render(" / "+i18n.T("btn.filter")+" ")) + " " +
-		m.zones.Mark("btn-help", m.theme.ButtonOff.Render(" ? "+i18n.T("btn.help")+" "))
+		m.zones.Mark("btn-filter", m.theme.ButtonOff.Render(" / "+i18n.T("btn.filter")+" "))
+	if m.principal.Can(auth.PermAdminUsers) {
+		toolbar += " " + m.zones.Mark("btn-admin", m.theme.ButtonPri.Render(" 👥 "+i18n.T("btn.users")+" "))
+	}
+	toolbar += " " + m.zones.Mark("btn-help", m.theme.ButtonOff.Render(" ? "+i18n.T("btn.help")+" ")) +
+		" " + m.zones.Mark("btn-logout", m.theme.ButtonOff.Render(" ⏻ "+i18n.T("btn.logout")+" "))
 
 	// 3. Body: optional sidebar (hidden when width < 64, like navi hideSide) + unified dashboard table
 	showSide := m.width >= 64
@@ -141,12 +169,13 @@ func (m Model) renderSidebar(w, h int) string {
 		lines = append(lines, strings.Repeat(" ", w))
 	}
 
-	addBtn := m.zones.Mark("srv-add", m.theme.ButtonPri.Render(ui.Truncate(i18n.T("sidebar.add"), max(w-2, 4))))
-	editBtn := m.zones.Mark("srv-edit", m.theme.ButtonOff.Render(i18n.T("sidebar.edit")))
-	delBtn := m.zones.Mark("srv-del", m.theme.ButtonOff.Render(i18n.T("sidebar.del")))
-
-	lines = append(lines, " "+addBtn)
-	lines = append(lines, " "+editBtn+" "+delBtn)
+	if m.principal.Can(auth.PermConfigServers) {
+		addBtn := m.zones.Mark("srv-add", m.theme.ButtonPri.Render(ui.Truncate(i18n.T("sidebar.add"), max(w-2, 4))))
+		editBtn := m.zones.Mark("srv-edit", m.theme.ButtonOff.Render(i18n.T("sidebar.edit")))
+		delBtn := m.zones.Mark("srv-del", m.theme.ButtonOff.Render(i18n.T("sidebar.del")))
+		lines = append(lines, " "+addBtn)
+		lines = append(lines, " "+editBtn+" "+delBtn)
+	}
 	for len(lines) < h {
 		lines = append(lines, strings.Repeat(" ", w))
 	}

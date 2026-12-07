@@ -14,6 +14,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	zone "github.com/lrstanley/bubblezone"
+	"github.com/robertocjunior/sentinel/internal/auth"
 	"github.com/robertocjunior/sentinel/internal/i18n"
 	"github.com/robertocjunior/sentinel/internal/store"
 	"github.com/robertocjunior/sentinel/internal/ui"
@@ -23,9 +24,12 @@ import (
 type viewMode int
 
 const (
-	viewSetup viewMode = iota
+	viewBootstrap viewMode = iota
+	viewLogin
+	viewSetup
 	viewMain
 	viewPicker
+	viewAdmin
 )
 
 type modalKind int
@@ -86,6 +90,12 @@ type Model struct {
 	height int
 	mode   viewMode
 
+	// Auth & RBAC
+	principal *auth.Principal
+	bootstrap bootstrapForm
+	login     loginForm
+	admin     adminState
+
 	// Servers (-1 in selectedSrv means "All Servers" unified view)
 	servers       []store.Server
 	selectedSrv   int
@@ -144,21 +154,49 @@ func New(st *store.Store, client winrm.Client, renderer *lipgloss.Renderer, sshU
 		filterInput: fi,
 	}
 
-	srvs, err := st.ListServers()
+	userCount, err := st.CountUsers()
+	if err != nil {
+		m.statusMsg = i18n.T("status.error", "err", ui.Sanitize(err.Error()))
+		m.statusIsErr = true
+	}
+	if userCount == 0 {
+		m.mode = viewBootstrap
+		m.bootstrap = newBootstrapForm(theme)
+	} else {
+		m.mode = viewLogin
+		m.login = newLoginForm(theme)
+	}
+	return m
+}
+
+func (m Model) finishAuthentication(p *auth.Principal) (Model, tea.Cmd) {
+	m.principal = p
+	srvs, err := m.store.ListServers()
 	if err != nil {
 		m.statusMsg = i18n.T("status.error", "err", ui.Sanitize(err.Error()))
 		m.statusIsErr = true
 	}
 	m.servers = srvs
 
-	if len(m.servers) == 0 {
+	if len(m.servers) == 0 && p.Can(auth.PermConfigServers) {
 		m.mode = viewSetup
-		m.setup = newSetupForm(theme, nil)
+		m.setup = newSetupForm(m.theme, nil)
 		m.hasCancelForm = false
-	} else {
-		m.mode = viewMain
-		m.selectedSrv = -1
+		return m, nil
 	}
+	m.mode = viewMain
+	m.selectedSrv = -1
+	return m.triggerDashboardRefresh()
+}
+
+func (m Model) doLogout() Model {
+	m.principal = nil
+	m.rows = nil
+	m.filtered = nil
+	m.modal = modalNone
+	m.filtering = false
+	m.mode = viewLogin
+	m.login = newLoginForm(m.theme)
 	return m
 }
 
@@ -334,7 +372,10 @@ func (m Model) triggerDashboardRefresh() (Model, tea.Cmd) {
 func (m Model) controlServiceCmd(opID int, srv store.Server, serviceName string, action winrm.Action) tea.Cmd {
 	client := m.winrm
 	st := m.store
-	sshUser := m.sshUser
+	actor := m.sshUser
+	if m.principal != nil && m.principal.Username != "" {
+		actor = m.principal.Username
+	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -344,7 +385,7 @@ func (m Model) controlServiceCmd(opID int, srv store.Server, serviceName string,
 			detail = err.Error()
 		}
 		if st != nil {
-			st.LogAction(srv.ID, sshUser, serviceName, string(action), err == nil, detail)
+			st.LogAction(srv.ID, actor, serviceName, string(action), err == nil, detail)
 		}
 		return actionDoneMsg{
 			opID:        opID,
@@ -468,11 +509,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
-		if m.mode == viewSetup {
+		switch m.mode {
+		case viewBootstrap:
+			return m.updateBootstrapKey(msg)
+		case viewLogin:
+			return m.updateLoginKey(msg)
+		case viewSetup:
 			return m.updateSetupKey(msg)
-		}
-		if m.mode == viewPicker {
+		case viewPicker:
 			return m.updatePickerKey(msg)
+		case viewAdmin:
+			return m.updateAdminKey(msg)
 		}
 		if m.modal != modalNone {
 			return m.updateModalKey(msg)
@@ -480,11 +527,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateMainKey(msg)
 
 	case tea.MouseMsg:
-		if m.mode == viewSetup {
+		switch m.mode {
+		case viewBootstrap:
+			return m.updateBootstrapMouse(msg)
+		case viewLogin:
+			return m.updateLoginMouse(msg)
+		case viewSetup:
 			return m.updateSetupMouse(msg)
-		}
-		if m.mode == viewPicker {
+		case viewPicker:
 			return m.updatePickerMouse(msg)
+		case viewAdmin:
+			return m.updateAdminMouse(msg)
 		}
 		if m.modal != modalNone {
 			return m.updateModalMouse(msg)
@@ -492,15 +545,44 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateMainMouse(msg)
 	}
 
-	if m.mode == viewSetup {
+	switch m.mode {
+	case viewBootstrap:
+		var cmd tea.Cmd
+		m.bootstrap, cmd = m.bootstrap.updateInputs(msg)
+		return m, cmd
+	case viewLogin:
+		var cmd tea.Cmd
+		m.login, cmd = m.login.updateInputs(msg)
+		return m, cmd
+	case viewSetup:
 		var cmd tea.Cmd
 		m.setup, cmd = m.setup.updateInputs(msg)
 		return m, cmd
-	}
-	if m.mode == viewPicker && m.picker.filtering {
-		var cmd tea.Cmd
-		m.picker.filterInput, cmd = m.picker.filterInput.Update(msg)
-		return m, cmd
+	case viewPicker:
+		if m.picker.filtering {
+			var cmd tea.Cmd
+			m.picker.filterInput, cmd = m.picker.filterInput.Update(msg)
+			return m, cmd
+		}
+	case viewAdmin:
+		if m.admin.sub == adminEditUser {
+			var cmd tea.Cmd
+			if m.admin.uFocus == 0 {
+				m.admin.uName, cmd = m.admin.uName.Update(msg)
+			} else {
+				m.admin.uPass, cmd = m.admin.uPass.Update(msg)
+			}
+			return m, cmd
+		}
+		if m.admin.sub == adminEditGroup {
+			var cmd tea.Cmd
+			if m.admin.gFocus == 0 {
+				m.admin.gName, cmd = m.admin.gName.Update(msg)
+			} else {
+				m.admin.gDesc, cmd = m.admin.gDesc.Update(msg)
+			}
+			return m, cmd
+		}
 	}
 	if m.filtering {
 		var cmd tea.Cmd
@@ -659,14 +741,31 @@ func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "r":
 		return m.requestServiceAction(winrm.ActionRestart)
 	case "m":
+		if !m.principal.Can(auth.PermConfigServices) {
+			m.statusMsg = i18n.T("auth.err.denied")
+			m.statusIsErr = true
+			return m, nil
+		}
 		if srv, ok := m.activeServerForEdit(); ok {
 			return m.openPicker(srv)
 		}
+	case "u":
+		return m.openAdmin(), nil
 	case "a":
+		if !m.principal.Can(auth.PermConfigServers) {
+			m.statusMsg = i18n.T("auth.err.denied")
+			m.statusIsErr = true
+			return m, nil
+		}
 		m.mode = viewSetup
 		m.setup = newSetupForm(m.theme, nil)
 		m.hasCancelForm = true
 	case "e":
+		if !m.principal.Can(auth.PermConfigServers) {
+			m.statusMsg = i18n.T("auth.err.denied")
+			m.statusIsErr = true
+			return m, nil
+		}
 		if srv, ok := m.activeServerForEdit(); ok {
 			m.mode = viewSetup
 			m.setup = newSetupForm(m.theme, &srv)
@@ -677,6 +776,20 @@ func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) requestServiceAction(action winrm.Action) (Model, tea.Cmd) {
+	var need string
+	switch action {
+	case winrm.ActionStart:
+		need = auth.PermServiceStart
+	case winrm.ActionStop:
+		need = auth.PermServiceStop
+	case winrm.ActionRestart:
+		need = auth.PermServiceRestart
+	}
+	if !m.principal.Can(need) {
+		m.statusMsg = i18n.T("auth.err.denied")
+		m.statusIsErr = true
+		return m, nil
+	}
 	row, ok := m.currentRow()
 	if !ok {
 		return m, nil
@@ -718,10 +831,19 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case m.zones.Get("btn-restart").InBounds(msg):
 		return m.requestServiceAction(winrm.ActionRestart)
 	case m.zones.Get("btn-pick").InBounds(msg):
+		if !m.principal.Can(auth.PermConfigServices) {
+			m.statusMsg = i18n.T("auth.err.denied")
+			m.statusIsErr = true
+			return m, nil
+		}
 		if srv, ok := m.activeServerForEdit(); ok {
 			return m.openPicker(srv)
 		}
 		return m, nil
+	case m.zones.Get("btn-admin").InBounds(msg):
+		return m.openAdmin(), nil
+	case m.zones.Get("btn-logout").InBounds(msg):
+		return m.doLogout(), nil
 	case m.zones.Get("btn-refresh").InBounds(msg):
 		return m.triggerDashboardRefresh()
 	case m.zones.Get("btn-filter").InBounds(msg):
@@ -740,11 +862,21 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case m.zones.Get("srv-add").InBounds(msg):
+		if !m.principal.Can(auth.PermConfigServers) {
+			m.statusMsg = i18n.T("auth.err.denied")
+			m.statusIsErr = true
+			return m, nil
+		}
 		m.mode = viewSetup
 		m.setup = newSetupForm(m.theme, nil)
 		m.hasCancelForm = true
 		return m, nil
 	case m.zones.Get("srv-edit").InBounds(msg):
+		if !m.principal.Can(auth.PermConfigServers) {
+			m.statusMsg = i18n.T("auth.err.denied")
+			m.statusIsErr = true
+			return m, nil
+		}
 		if srv, ok := m.activeServerForEdit(); ok {
 			m.mode = viewSetup
 			m.setup = newSetupForm(m.theme, &srv)
@@ -752,6 +884,11 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case m.zones.Get("srv-del").InBounds(msg):
+		if !m.principal.Can(auth.PermConfigServers) {
+			m.statusMsg = i18n.T("auth.err.denied")
+			m.statusIsErr = true
+			return m, nil
+		}
 		if _, ok := m.activeServerForEdit(); ok {
 			m.modal = modalConfirmDelServer
 		}

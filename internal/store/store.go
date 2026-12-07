@@ -112,8 +112,10 @@ func (s *Store) migrate() error {
 		created_at TEXT NOT NULL
 	);
 	`
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	return s.migrateAuth()
 }
 
 // ListServers returns all configured servers with decrypted credentials in memory.
