@@ -5,7 +5,9 @@ package app
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -23,6 +25,7 @@ type viewMode int
 const (
 	viewSetup viewMode = iota
 	viewMain
+	viewPicker
 )
 
 type modalKind int
@@ -42,7 +45,21 @@ func tickCmd() tea.Cmd {
 	})
 }
 
-type servicesLoadedMsg struct {
+// dashboardRow represents a monitored service from a specific Windows server
+// displayed on the unified main screen.
+type dashboardRow struct {
+	Server  store.Server
+	Service winrm.Service
+	Err     string
+}
+
+type dashboardLoadedMsg struct {
+	opID int
+	rows []dashboardRow
+	errs int
+}
+
+type pickerLoadedMsg struct {
 	opID     int
 	serverID int64
 	services []winrm.Service
@@ -69,28 +86,31 @@ type Model struct {
 	height int
 	mode   viewMode
 
-	// Servers
+	// Servers (-1 in selectedSrv means "All Servers" unified view)
 	servers       []store.Server
 	selectedSrv   int
 	setup         setupForm
 	hasCancelForm bool
 
-	// Services list
-	services []winrm.Service
-	filtered []winrm.Service
+	// Main dashboard (monitored services only)
+	rows     []dashboardRow
+	filtered []dashboardRow
 	cursor   int
 	offset   int
 	loading  bool
 	opID     int
 
-	// Filter
+	// Service picker (per-server selection screen)
+	picker pickerState
+
+	// Filter (main screen)
 	filtering   bool
 	filterInput textinput.Model
 
 	// Modals
 	modal         modalKind
 	pendingAction winrm.Action
-	pendingSvc    string
+	pendingRow    dashboardRow
 
 	// Status & animation
 	statusMsg   string
@@ -118,8 +138,9 @@ func New(st *store.Store, client winrm.Client, renderer *lipgloss.Renderer, sshU
 		theme:       theme,
 		zones:       zm,
 		sshUser:     sshUser,
-		width:       104,
+		width:       108,
 		height:      30,
+		selectedSrv: -1, // Unified view across all servers by default
 		filterInput: fi,
 	}
 
@@ -136,7 +157,7 @@ func New(st *store.Store, client winrm.Client, renderer *lipgloss.Renderer, sshU
 		m.hasCancelForm = false
 	} else {
 		m.mode = viewMain
-		m.selectedSrv = 0
+		m.selectedSrv = -1
 	}
 	return m
 }
@@ -151,39 +172,163 @@ func (m Model) Close() {
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{textinput.Blink, tickCmd()}
 	if m.mode == viewMain && len(m.servers) > 0 {
-		m.loading = true
-		cmds = append(cmds, m.fetchServicesCmd(m.opID, m.servers[m.selectedSrv]))
+		m, refreshCmd := m.triggerDashboardRefresh()
+		if refreshCmd != nil {
+			cmds = append(cmds, refreshCmd)
+		}
+		_ = m
 	}
 	return tea.Batch(cmds...)
 }
 
-func (m Model) currentServer() (store.Server, bool) {
-	if m.selectedSrv < 0 || m.selectedSrv >= len(m.servers) {
-		return store.Server{}, false
+func (m Model) activeServerForEdit() (store.Server, bool) {
+	if m.selectedSrv >= 0 && m.selectedSrv < len(m.servers) {
+		return m.servers[m.selectedSrv], true
 	}
-	return m.servers[m.selectedSrv], true
+	if row, ok := m.currentRow(); ok {
+		return row.Server, true
+	}
+	if len(m.servers) > 0 {
+		return m.servers[0], true
+	}
+	return store.Server{}, false
 }
 
-func (m Model) currentService() (winrm.Service, bool) {
+func (m Model) currentRow() (dashboardRow, bool) {
 	if m.cursor < 0 || m.cursor >= len(m.filtered) {
-		return winrm.Service{}, false
+		return dashboardRow{}, false
 	}
 	return m.filtered[m.cursor], true
 }
 
-func (m Model) fetchServicesCmd(opID int, srv store.Server) tea.Cmd {
-	client := m.winrm
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		svcs, err := client.ListServices(ctx, srv)
-		return servicesLoadedMsg{
-			opID:     opID,
-			serverID: srv.ID,
-			services: svcs,
-			err:      err,
-		}
+// triggerDashboardRefresh queries only the selected monitored services across
+// either all servers (selectedSrv == -1) or the chosen server.
+func (m Model) triggerDashboardRefresh() (Model, tea.Cmd) {
+	if len(m.servers) == 0 {
+		m.rows = nil
+		m.filtered = nil
+		m.loading = false
+		return m, nil
 	}
+
+	var targetServers []store.Server
+	if m.selectedSrv >= 0 && m.selectedSrv < len(m.servers) {
+		targetServers = []store.Server{m.servers[m.selectedSrv]}
+	} else {
+		targetServers = append([]store.Server(nil), m.servers...)
+	}
+
+	// Build map of serverID -> monitored services from SQLite
+	type serverJob struct {
+		srv       store.Server
+		monitored []store.MonitoredService
+	}
+	var jobs []serverJob
+	totalMonitored := 0
+	for _, srv := range targetServers {
+		mons, err := m.store.ListMonitored(srv.ID)
+		if err != nil || len(mons) == 0 {
+			continue
+		}
+		jobs = append(jobs, serverJob{srv: srv, monitored: mons})
+		totalMonitored += len(mons)
+	}
+
+	if totalMonitored == 0 {
+		m.opID++
+		m.loading = false
+		m.rows = nil
+		m.filtered = nil
+		m.statusMsg = i18n.T("status.no_monitored")
+		m.statusIsErr = false
+		return m, nil
+	}
+
+	m.opID++
+	opID := m.opID
+	m.loading = true
+	m.statusMsg = i18n.T("status.loading_dashboard", "count", totalMonitored)
+	m.statusIsErr = false
+	client := m.winrm
+
+	cmd := func() tea.Msg {
+		var (
+			wg      sync.WaitGroup
+			mu      sync.Mutex
+			allRows []dashboardRow
+			errCnt  int
+		)
+
+		for _, j := range jobs {
+			wg.Add(1)
+			go func(job serverJob) {
+				defer wg.Done()
+				names := make([]string, len(job.monitored))
+				for i, ms := range job.monitored {
+					names[i] = ms.ServiceName
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
+
+				svcs, err := client.ListSpecificServices(ctx, job.srv, names)
+				if err != nil {
+					mu.Lock()
+					errCnt++
+					for _, ms := range job.monitored {
+						allRows = append(allRows, dashboardRow{
+							Server: job.srv,
+							Service: winrm.Service{
+								Name:        ms.ServiceName,
+								DisplayName: ms.DisplayName,
+								Status:      "Offline",
+								StartType:   "-",
+							},
+							Err: err.Error(),
+						})
+					}
+					mu.Unlock()
+					return
+				}
+
+				byName := make(map[string]winrm.Service, len(svcs))
+				for _, s := range svcs {
+					byName[strings.ToLower(s.Name)] = s
+				}
+
+				mu.Lock()
+				for _, ms := range job.monitored {
+					if live, ok := byName[strings.ToLower(ms.ServiceName)]; ok {
+						allRows = append(allRows, dashboardRow{Server: job.srv, Service: live})
+					} else {
+						allRows = append(allRows, dashboardRow{
+							Server: job.srv,
+							Service: winrm.Service{
+								Name:        ms.ServiceName,
+								DisplayName: ms.DisplayName,
+								Status:      "NotFound",
+								StartType:   "-",
+							},
+						})
+					}
+				}
+				mu.Unlock()
+			}(j)
+		}
+		wg.Wait()
+
+		sort.Slice(allRows, func(i, j int) bool {
+			li := strings.ToLower(allRows[i].Server.DisplayLabel())
+			lj := strings.ToLower(allRows[j].Server.DisplayLabel())
+			if li != lj {
+				return li < lj
+			}
+			return strings.ToLower(allRows[i].Service.Name) < strings.ToLower(allRows[j].Service.Name)
+		})
+
+		return dashboardLoadedMsg{opID: opID, rows: allRows, errs: errCnt}
+	}
+
+	return m, cmd
 }
 
 func (m Model) controlServiceCmd(opID int, srv store.Server, serviceName string, action winrm.Action) tea.Cmd {
@@ -214,14 +359,15 @@ func (m Model) controlServiceCmd(opID int, srv store.Server, serviceName string,
 func (m *Model) applyFilter() {
 	q := strings.ToLower(strings.TrimSpace(m.filterInput.Value()))
 	if q == "" {
-		m.filtered = append([]winrm.Service(nil), m.services...)
+		m.filtered = append([]dashboardRow(nil), m.rows...)
 	} else {
-		out := make([]winrm.Service, 0, len(m.services))
-		for _, s := range m.services {
-			if strings.Contains(strings.ToLower(s.Name), q) ||
-				strings.Contains(strings.ToLower(s.DisplayName), q) ||
-				strings.Contains(strings.ToLower(s.Status), q) {
-				out = append(out, s)
+		out := make([]dashboardRow, 0, len(m.rows))
+		for _, r := range m.rows {
+			if strings.Contains(strings.ToLower(r.Server.DisplayLabel()), q) ||
+				strings.Contains(strings.ToLower(r.Service.Name), q) ||
+				strings.Contains(strings.ToLower(r.Service.DisplayName), q) ||
+				strings.Contains(strings.ToLower(r.Service.Status), q) {
+				out = append(out, r)
 			}
 		}
 		m.filtered = out
@@ -262,18 +408,6 @@ func (m *Model) clampCursor() {
 	}
 }
 
-func (m Model) triggerRefresh() (Model, tea.Cmd) {
-	srv, ok := m.currentServer()
-	if !ok {
-		return m, nil
-	}
-	m.opID++
-	m.loading = true
-	m.statusMsg = i18n.T("status.loading", "host", ui.Sanitize(srv.Host))
-	m.statusIsErr = false
-	return m, m.fetchServicesCmd(m.opID, srv)
-}
-
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tickMsg:
@@ -284,26 +418,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = max(msg.Width, 24)
 		m.height = max(msg.Height, 10)
 		m.clampCursor()
+		m.picker.clamp(m.pickerVisibleRows())
 		return m, nil
 
-	case servicesLoadedMsg:
+	case dashboardLoadedMsg:
 		if msg.opID != m.opID {
-			return m, nil // discard stale async result
-		}
-		m.loading = false
-		if msg.err != nil {
-			m.services = nil
-			m.filtered = nil
-			m.statusMsg = i18n.T("status.error", "err", ui.Sanitize(msg.err.Error()))
-			m.statusIsErr = true
 			return m, nil
 		}
-		m.services = msg.services
+		m.loading = false
+		m.rows = msg.rows
 		m.applyFilter()
-		if srv, ok := m.currentServer(); ok {
-			m.statusMsg = i18n.T("status.loaded", "count", len(m.services), "host", ui.Sanitize(srv.Host))
+		if msg.errs > 0 {
+			m.statusMsg = i18n.T("status.loaded_partial", "count", len(m.rows), "errs", msg.errs)
+			m.statusIsErr = true
+		} else {
+			m.statusMsg = i18n.T("status.loaded_dashboard", "count", len(m.rows))
+			m.statusIsErr = false
 		}
-		m.statusIsErr = false
+		return m, nil
+
+	case pickerLoadedMsg:
+		if msg.opID != m.opID || m.mode != viewPicker {
+			return m, nil
+		}
+		m.picker.loading = false
+		if msg.err != nil {
+			m.picker.errMsg = ui.Sanitize(msg.err.Error())
+			return m, nil
+		}
+		m.picker.all = msg.services
+		m.picker.applyFilter(m.pickerVisibleRows())
 		return m, nil
 
 	case actionDoneMsg:
@@ -318,8 +462,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.statusMsg = i18n.T("status.action_ok", "action", string(msg.action), "service", ui.Sanitize(msg.serviceName))
 		m.statusIsErr = false
-		// Refresh service statuses right after action completes.
-		return m.triggerRefresh()
+		return m.triggerDashboardRefresh()
 
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
@@ -327,6 +470,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.mode == viewSetup {
 			return m.updateSetupKey(msg)
+		}
+		if m.mode == viewPicker {
+			return m.updatePickerKey(msg)
 		}
 		if m.modal != modalNone {
 			return m.updateModalKey(msg)
@@ -337,6 +483,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode == viewSetup {
 			return m.updateSetupMouse(msg)
 		}
+		if m.mode == viewPicker {
+			return m.updatePickerMouse(msg)
+		}
 		if m.modal != modalNone {
 			return m.updateModalMouse(msg)
 		}
@@ -346,6 +495,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.mode == viewSetup {
 		var cmd tea.Cmd
 		m.setup, cmd = m.setup.updateInputs(msg)
+		return m, cmd
+	}
+	if m.mode == viewPicker && m.picker.filtering {
+		var cmd tea.Cmd
+		m.picker.filterInput, cmd = m.picker.filterInput.Update(msg)
 		return m, cmd
 	}
 	if m.filtering {
@@ -407,20 +561,19 @@ func (m Model) updateModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) executeConfirmedAction() (Model, tea.Cmd) {
 	m.modal = modalNone
-	srv, ok := m.currentServer()
-	if !ok || m.pendingSvc == "" {
+	if m.pendingRow.Service.Name == "" {
 		return m, nil
 	}
 	m.opID++
 	m.loading = true
-	m.statusMsg = i18n.T("status.executing", "action", string(m.pendingAction), "service", ui.Sanitize(m.pendingSvc))
+	m.statusMsg = i18n.T("status.executing", "action", string(m.pendingAction), "service", ui.Sanitize(m.pendingRow.Service.Name))
 	m.statusIsErr = false
-	return m, m.controlServiceCmd(m.opID, srv, m.pendingSvc, m.pendingAction)
+	return m, m.controlServiceCmd(m.opID, m.pendingRow.Server, m.pendingRow.Service.Name, m.pendingAction)
 }
 
 func (m Model) executeDeleteServer() (Model, tea.Cmd) {
 	m.modal = modalNone
-	srv, ok := m.currentServer()
+	srv, ok := m.activeServerForEdit()
 	if !ok {
 		return m, nil
 	}
@@ -432,17 +585,15 @@ func (m Model) executeDeleteServer() (Model, tea.Cmd) {
 	srvs, _ := m.store.ListServers()
 	m.servers = srvs
 	if len(m.servers) == 0 {
-		m.services = nil
+		m.rows = nil
 		m.filtered = nil
 		m.mode = viewSetup
 		m.setup = newSetupForm(m.theme, nil)
 		m.hasCancelForm = false
 		return m, nil
 	}
-	if m.selectedSrv >= len(m.servers) {
-		m.selectedSrv = len(m.servers) - 1
-	}
-	return m.triggerRefresh()
+	m.selectedSrv = -1
+	return m.triggerDashboardRefresh()
 }
 
 func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -498,7 +649,7 @@ func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.applyFilter()
 		}
 	case "f5":
-		return m.triggerRefresh()
+		return m.triggerDashboardRefresh()
 	case "f1":
 		m.modal = modalHelp
 	case "s":
@@ -507,12 +658,16 @@ func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.requestServiceAction(winrm.ActionStop)
 	case "r":
 		return m.requestServiceAction(winrm.ActionRestart)
+	case "m":
+		if srv, ok := m.activeServerForEdit(); ok {
+			return m.openPicker(srv)
+		}
 	case "a":
 		m.mode = viewSetup
 		m.setup = newSetupForm(m.theme, nil)
 		m.hasCancelForm = true
 	case "e":
-		if srv, ok := m.currentServer(); ok {
+		if srv, ok := m.activeServerForEdit(); ok {
 			m.mode = viewSetup
 			m.setup = newSetupForm(m.theme, &srv)
 			m.hasCancelForm = true
@@ -522,14 +677,13 @@ func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) requestServiceAction(action winrm.Action) (Model, tea.Cmd) {
-	svc, ok := m.currentService()
+	row, ok := m.currentRow()
 	if !ok {
 		return m, nil
 	}
 	m.pendingAction = action
-	m.pendingSvc = svc.Name
+	m.pendingRow = row
 	if action == winrm.ActionStart {
-		// Start executes directly; Stop and Restart ask for confirmation.
 		return m.executeConfirmedAction()
 	}
 	m.modal = modalConfirmAction
@@ -563,8 +717,13 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m.requestServiceAction(winrm.ActionStop)
 	case m.zones.Get("btn-restart").InBounds(msg):
 		return m.requestServiceAction(winrm.ActionRestart)
+	case m.zones.Get("btn-pick").InBounds(msg):
+		if srv, ok := m.activeServerForEdit(); ok {
+			return m.openPicker(srv)
+		}
+		return m, nil
 	case m.zones.Get("btn-refresh").InBounds(msg):
-		return m.triggerRefresh()
+		return m.triggerDashboardRefresh()
 	case m.zones.Get("btn-filter").InBounds(msg):
 		m.filtering = true
 		m.filterInput.Focus()
@@ -572,20 +731,28 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case m.zones.Get("btn-help").InBounds(msg):
 		m.modal = modalHelp
 		return m, nil
+	case m.zones.Get("srv-all").InBounds(msg):
+		if m.selectedSrv != -1 {
+			m.selectedSrv = -1
+			m.cursor = 0
+			m.offset = 0
+			return m.triggerDashboardRefresh()
+		}
+		return m, nil
 	case m.zones.Get("srv-add").InBounds(msg):
 		m.mode = viewSetup
 		m.setup = newSetupForm(m.theme, nil)
 		m.hasCancelForm = true
 		return m, nil
 	case m.zones.Get("srv-edit").InBounds(msg):
-		if srv, ok := m.currentServer(); ok {
+		if srv, ok := m.activeServerForEdit(); ok {
 			m.mode = viewSetup
 			m.setup = newSetupForm(m.theme, &srv)
 			m.hasCancelForm = true
 		}
 		return m, nil
 	case m.zones.Get("srv-del").InBounds(msg):
-		if _, ok := m.currentServer(); ok {
+		if _, ok := m.activeServerForEdit(); ok {
 			m.modal = modalConfirmDelServer
 		}
 		return m, nil
@@ -598,8 +765,7 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				m.selectedSrv = i
 				m.cursor = 0
 				m.offset = 0
-				m.filterInput.SetValue("")
-				return m.triggerRefresh()
+				return m.triggerDashboardRefresh()
 			}
 			return m, nil
 		}

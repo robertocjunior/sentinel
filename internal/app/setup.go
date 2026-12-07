@@ -268,17 +268,27 @@ func (m Model) submitSetup() (Model, tea.Cmd) {
 		return m, nil
 	}
 	m.servers = srvs
+	var savedSrv store.Server
 	for i, s := range m.servers {
 		if s.ID == id {
 			m.selectedSrv = i
+			savedSrv = s
 			break
 		}
 	}
+
+	// If this server has no monitored services yet (e.g. newly added),
+	// open the Service Picker immediately so the user can choose which services to control.
+	mons, _ := m.store.ListMonitored(savedSrv.ID)
+	if len(mons) == 0 && savedSrv.ID > 0 {
+		return m.openPicker(savedSrv)
+	}
+
 	m.mode = viewMain
 	m.cursor = 0
 	m.offset = 0
 	m.filterInput.SetValue("")
-	return m.triggerRefresh()
+	return m.triggerDashboardRefresh()
 }
 
 func (m Model) viewSetup() string {

@@ -22,12 +22,26 @@ func (m *mockWinRM) ListServices(_ context.Context, _ store.Server) ([]winrm.Ser
 	return append([]winrm.Service(nil), m.services...), nil
 }
 
+func (m *mockWinRM) ListSpecificServices(_ context.Context, _ store.Server, names []string) ([]winrm.Service, error) {
+	want := map[string]bool{}
+	for _, n := range names {
+		want[strings.ToLower(n)] = true
+	}
+	var out []winrm.Service
+	for _, s := range m.services {
+		if want[strings.ToLower(s.Name)] {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
 func (m *mockWinRM) ControlService(_ context.Context, _ store.Server, name string, action winrm.Action) error {
 	m.actions = append(m.actions, string(action)+":"+name)
 	return nil
 }
 
-func TestFirstRunOpensSetupAndSavesEncryptedServer(t *testing.T) {
+func TestSetupToPickerToUnifiedDashboardFlow(t *testing.T) {
 	_ = i18n.Init("pt-BR")
 	tmp := t.TempDir()
 	key, err := crypto.LoadOrCreateKey("", filepath.Join(tmp, "master.key"))
@@ -43,7 +57,9 @@ func TestFirstRunOpensSetupAndSavesEncryptedServer(t *testing.T) {
 
 	mock := &mockWinRM{
 		services: []winrm.Service{
+			{Name: "AppServer", DisplayName: "TOTVS AppServer", Status: "Running", StartType: "Automatic"},
 			{Name: "Spooler", DisplayName: "Print Spooler", Status: "Running", StartType: "Automatic"},
+			{Name: "wuauserv", DisplayName: "Windows Update", Status: "Stopped", StartType: "Manual"},
 		},
 	}
 
@@ -54,49 +70,72 @@ func TestFirstRunOpensSetupAndSavesEncryptedServer(t *testing.T) {
 		t.Fatalf("expected first run to open viewSetup, got %v", m.mode)
 	}
 
-	// Fill setup form and submit.
+	// 1. Register server -> automatically opens service picker (viewPicker).
+	m.setup.name.SetValue("Protheus-01")
 	m.setup.host.SetValue("192.168.0.10")
 	m.setup.port.SetValue("5985")
 	m.setup.user.SetValue(`EMPRESA\svc_sentinel`)
 	m.setup.pass.SetValue("SuperSecret123!")
 
 	m, cmd := m.submitSetup()
-	if m.mode != viewMain {
-		t.Fatalf("expected viewMain after submitSetup, got %v (err=%q)", m.mode, m.setup.errMsg)
+	if m.mode != viewPicker {
+		t.Fatalf("expected viewPicker after saving first server, got %v (err=%q)", m.mode, m.setup.errMsg)
 	}
 	if cmd == nil {
-		t.Fatal("expected refresh command after saving server")
+		t.Fatal("expected picker load command")
 	}
 
-	// Execute async refresh message.
-	msg := cmd()
-	next, _ := m.Update(msg)
+	// 2. Receive full service list in picker.
+	next, _ := m.Update(cmd())
 	m = next.(Model)
-	if len(m.filtered) != 1 || m.filtered[0].Name != "Spooler" {
-		t.Fatalf("expected Spooler service loaded, got %+v", m.filtered)
+	if len(m.picker.filtered) != 3 {
+		t.Fatalf("expected 3 services in picker, got %d", len(m.picker.filtered))
 	}
 
-	// Render view to verify no panic and expected content.
+	// 3. Select only "AppServer" (index 0) using Space, then save with Ctrl+S.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	m = next.(Model)
+	if len(m.picker.selected) != 1 {
+		t.Fatalf("expected 1 selected service, got %d", len(m.picker.selected))
+	}
+
+	next, dashCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	m = next.(Model)
+	if m.mode != viewMain {
+		t.Fatalf("expected viewMain after saving picker selection, got %v", m.mode)
+	}
+	if dashCmd == nil {
+		t.Fatal("expected dashboard refresh command")
+	}
+
+	// 4. Unified dashboard shows ONLY the selected service (AppServer), not Spooler or wuauserv.
+	next, _ = m.Update(dashCmd())
+	m = next.(Model)
+	if len(m.filtered) != 1 || m.filtered[0].Service.Name != "AppServer" {
+		t.Fatalf("expected only AppServer on dashboard, got %+v", m.filtered)
+	}
+
 	v := m.View()
-	if !strings.Contains(v, "Spooler") {
-		t.Fatalf("expected rendered view to contain Spooler")
+	if !strings.Contains(v, "AppServer") || !strings.Contains(v, "Protheus-01") {
+		t.Fatalf("expected rendered dashboard to contain AppServer and Protheus-01")
+	}
+	if strings.Contains(v, "wuauserv") {
+		t.Fatalf("unselected service wuauserv must not appear on main dashboard")
 	}
 
-	// Trigger stop -> should open confirmation modal.
+	// 5. Stop AppServer -> opens confirmation modal -> Enter executes stop.
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 	m = next.(Model)
 	if m.modal != modalConfirmAction {
 		t.Fatalf("expected confirmation modal for stop, got %v", m.modal)
 	}
-
-	// Confirm with Enter -> runs mock action.
 	next, actCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	if actCmd == nil {
 		t.Fatal("expected action command on confirm")
 	}
 	actCmd()
-	if len(mock.actions) != 1 || mock.actions[0] != "stop:Spooler" {
+	if len(mock.actions) != 1 || mock.actions[0] != "stop:AppServer" {
 		t.Fatalf("unexpected actions: %v", mock.actions)
 	}
 }

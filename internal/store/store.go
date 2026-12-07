@@ -1,5 +1,5 @@
 // Package store persists managed Windows servers (with AES-256-GCM encrypted
-// passwords) and audit logs in SQLite.
+// passwords), selected monitored services per server, and audit logs in SQLite.
 package store
 
 import (
@@ -34,6 +34,15 @@ func (s Server) DisplayLabel() string {
 		return s.Name
 	}
 	return s.Host
+}
+
+// MonitoredService represents a specific Windows service chosen to appear
+// on the main control dashboard for a given server.
+type MonitoredService struct {
+	ID          int64
+	ServerID    int64
+	ServiceName string
+	DisplayName string
 }
 
 // Store wraps SQLite persistence with transparent credential encryption.
@@ -82,6 +91,14 @@ func (s *Store) migrate() error {
 		password_enc TEXT NOT NULL,
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS monitored_services (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		server_id INTEGER NOT NULL,
+		service_name TEXT NOT NULL,
+		display_name TEXT NOT NULL DEFAULT '',
+		UNIQUE(server_id, service_name)
 	);
 
 	CREATE TABLE IF NOT EXISTS audit_log (
@@ -185,10 +202,94 @@ func (s *Store) SaveServer(srv Server) (int64, error) {
 	return srv.ID, err
 }
 
-// DeleteServer removes a server configuration by ID.
+// DeleteServer removes a server configuration and its monitored services by ID.
 func (s *Store) DeleteServer(id int64) error {
-	_, err := s.db.Exec(`DELETE FROM servers WHERE id = ?`, id)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM monitored_services WHERE server_id = ?`, id); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM servers WHERE id = ?`, id); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListMonitored returns the selected services for a specific server.
+func (s *Store) ListMonitored(serverID int64) ([]MonitoredService, error) {
+	rows, err := s.db.Query(`
+		SELECT id, server_id, service_name, display_name
+		FROM monitored_services
+		WHERE server_id = ?
+		ORDER BY LOWER(service_name) ASC
+	`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []MonitoredService
+	for rows.Next() {
+		var m MonitoredService
+		if err := rows.Scan(&m.ID, &m.ServerID, &m.ServiceName, &m.DisplayName); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListAllMonitored returns all selected services across all configured servers.
+func (s *Store) ListAllMonitored() ([]MonitoredService, error) {
+	rows, err := s.db.Query(`
+		SELECT id, server_id, service_name, display_name
+		FROM monitored_services
+		ORDER BY server_id ASC, LOWER(service_name) ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []MonitoredService
+	for rows.Next() {
+		var m MonitoredService
+		if err := rows.Scan(&m.ID, &m.ServerID, &m.ServiceName, &m.DisplayName); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// SetMonitored atomically replaces the monitored services list for a server.
+func (s *Store) SetMonitored(serverID int64, services []MonitoredService) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM monitored_services WHERE server_id = ?`, serverID); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO monitored_services (server_id, service_name, display_name) VALUES (?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+
+	for _, svc := range services {
+		if _, err := stmt.Exec(serverID, svc.ServiceName, svc.DisplayName); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // LogAction records a service control action in the audit log.

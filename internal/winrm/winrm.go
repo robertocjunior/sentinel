@@ -38,6 +38,7 @@ type Service struct {
 // Client is the interface used by the UI so tests can mock WinRM cleanly.
 type Client interface {
 	ListServices(ctx context.Context, srv store.Server) ([]Service, error)
+	ListSpecificServices(ctx context.Context, srv store.Server, names []string) ([]Service, error)
 	ControlService(ctx context.Context, srv store.Server, serviceName string, action Action) error
 }
 
@@ -80,6 +81,48 @@ func BuildControlScript(serviceName string, action Action) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported action: %q", action)
 	}
+}
+
+// BuildListSpecificScript generates a hardened PowerShell command to query only
+// the requested Windows service names.
+func BuildListSpecificScript(names []string) (string, error) {
+	if len(names) == 0 {
+		return "", errors.New("no service names provided")
+	}
+	quoted := make([]string, 0, len(names))
+	for _, n := range names {
+		if err := ValidateServiceName(n); err != nil {
+			return "", err
+		}
+		quoted = append(quoted, "'"+strings.ReplaceAll(n, "'", "''")+"'")
+	}
+	return fmt.Sprintf(
+		`Get-Service -Name @(%s) -ErrorAction SilentlyContinue | Select-Object Name,DisplayName,@{N='Status';E={$_.Status.ToString()}},@{N='StartType';E={$_.StartType.ToString()}} | ConvertTo-Json -Compress`,
+		strings.Join(quoted, ","),
+	), nil
+}
+
+// ListSpecificServices queries only the specified service names on a Windows Server.
+func (c *RealClient) ListSpecificServices(ctx context.Context, srv store.Server, names []string) ([]Service, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	script, err := BuildListSpecificScript(names)
+	if err != nil {
+		return nil, err
+	}
+	stdout, stderr, exitCode, err := c.runPowerShell(ctx, srv, script)
+	if err != nil {
+		return nil, err
+	}
+	if exitCode != 0 {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = fmt.Sprintf("PowerShell exited with code %d", exitCode)
+		}
+		return nil, errors.New(msg)
+	}
+	return ParseServicesJSON(stdout)
 }
 
 // ListServices fetches all services from a Windows Server via WinRM.

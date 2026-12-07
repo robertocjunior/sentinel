@@ -36,6 +36,17 @@ func TestValidateServiceNameBlocksInjection(t *testing.T) {
 			t.Errorf("BuildControlScript(%q) unexpected error: %v", name, err)
 		}
 	}
+
+	if _, err := BuildListSpecificScript([]string{"Spooler", "Spooler; whoami"}); err == nil {
+		t.Error("expected BuildListSpecificScript to reject injected service name")
+	}
+	script, err := BuildListSpecificScript([]string{"Spooler", "TOTVS-AppServer_01"})
+	if err != nil {
+		t.Fatalf("BuildListSpecificScript valid failed: %v", err)
+	}
+	if script == "" {
+		t.Fatal("expected non-empty PowerShell script")
+	}
 }
 
 func TestParseServicesJSONSingleAndArray(t *testing.T) {
