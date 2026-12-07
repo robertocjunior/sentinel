@@ -145,3 +145,79 @@ func TestCrossServerDependencyEnforcement(t *testing.T) {
 		t.Fatalf("expected MSSQLSERVER stop to be allowed, got: %v", err)
 	}
 }
+
+func TestBlockRulesAndOrEvaluation(t *testing.T) {
+	tmp := t.TempDir()
+	key, _ := crypto.LoadOrCreateKey("", filepath.Join(tmp, "master.key"))
+	box, _ := crypto.NewBox(key)
+	st, err := store.Open(filepath.Join(tmp, "sentinel.db"), box)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer st.Close()
+
+	srv1ID, _ := st.SaveServer(store.Server{Name: "SRV-PRI", Host: "10.0.1.1", Port: 5985, Username: `DOM\svc`, Password: "pwd"})
+	srv2ID, _ := st.SaveServer(store.Server{Name: "SRV-DR", Host: "10.0.1.2", Port: 5985, Username: `DOM\svc`, Password: "pwd"})
+
+	_ = st.SetMonitored(srv1ID, []store.MonitoredService{
+		{ServerID: srv1ID, ServiceName: "AppServer"},
+		{ServerID: srv1ID, ServiceName: "DBPrimary"},
+		{ServerID: srv1ID, ServiceName: "Maintenance"},
+	})
+	_ = st.SetMonitored(srv2ID, []store.MonitoredService{
+		{ServerID: srv2ID, ServiceName: "DBStandby"},
+	})
+
+	appID, _ := st.FindMonitoredID(srv1ID, "AppServer")
+	dbPriID, _ := st.FindMonitoredID(srv1ID, "DBPrimary")
+	maintID, _ := st.FindMonitoredID(srv1ID, "Maintenance")
+	dbDRID, _ := st.FindMonitoredID(srv2ID, "DBStandby")
+
+	// Expression:
+	// IF (DBPrimary IS RUNNING AND Maintenance IS STOPPED)
+	// OR (DBStandby IS RUNNING)
+	// -> ALLOW START AppServer
+	blocks := []store.RuleBlock{
+		{
+			Conditions: []store.RuleCondition{
+				{TargetMonitoredID: dbPriID, Condition: store.CondRunning},
+				{TargetMonitoredID: maintID, Condition: store.CondStopped},
+			},
+		},
+		{
+			Conditions: []store.RuleCondition{
+				{TargetMonitoredID: dbDRID, Condition: store.CondRunning},
+			},
+		},
+	}
+	if err := st.SaveRuleBlocks(appID, string(winrm.ActionStart), blocks); err != nil {
+		t.Fatalf("SaveRuleBlocks: %v", err)
+	}
+
+	srv1, _ := st.GetServerByID(srv1ID)
+	client := &stubWinRM{
+		statuses: map[string]string{
+			"10.0.1.1:dbprimary":   "Running",
+			"10.0.1.1:maintenance": "Running", // breaks Block 1
+			"10.0.1.2:dbstandby":   "Stopped", // breaks Block 2
+		},
+	}
+
+	// Both blocks fail -> blocked.
+	if err := CheckAction(context.Background(), st, client, srv1, "AppServer", winrm.ActionStart); err == nil {
+		t.Fatal("expected start to be blocked when both OR blocks fail")
+	}
+
+	// Block 2 passes (DBStandby Running) even though Block 1 still fails -> allowed!
+	client.statuses["10.0.1.2:dbstandby"] = "Running"
+	if err := CheckAction(context.Background(), st, client, srv1, "AppServer", winrm.ActionStart); err != nil {
+		t.Fatalf("expected start to be allowed when OR block 2 passes, got: %v", err)
+	}
+
+	// Block 2 fails, Block 1 passes (DBPrimary Running AND Maintenance Stopped) -> allowed!
+	client.statuses["10.0.1.2:dbstandby"] = "Stopped"
+	client.statuses["10.0.1.1:maintenance"] = "Stopped"
+	if err := CheckAction(context.Background(), st, client, srv1, "AppServer", winrm.ActionStart); err != nil {
+		t.Fatalf("expected start to be allowed when block 1 passes, got: %v", err)
+	}
+}

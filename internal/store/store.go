@@ -118,7 +118,10 @@ func (s *Store) migrate() error {
 	if err := s.migrateAuth(); err != nil {
 		return err
 	}
-	return s.migrateDeps()
+	if err := s.migrateDeps(); err != nil {
+		return err
+	}
+	return s.migrateRuleSets()
 }
 
 // ListServers returns all configured servers with decrypted credentials in memory.
@@ -225,6 +228,7 @@ func (s *Store) DeleteServer(id int64) error {
 		return err
 	}
 	s.cleanupOrphanDeps()
+	s.cleanupOrphanRuleSets()
 	return nil
 }
 
@@ -302,6 +306,7 @@ func (s *Store) SetMonitored(serverID int64, services []MonitoredService) error 
 		return err
 	}
 	s.cleanupOrphanDeps()
+	s.cleanupOrphanRuleSets()
 	return nil
 }
 

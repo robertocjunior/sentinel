@@ -67,6 +67,12 @@ func CheckAction(
 	if err != nil {
 		return nil // not tracked as monitored
 	}
+
+	// 1. Evaluate visual block rules (SE / E / OU) configured for this service + action.
+	if err := CheckRuleBlocks(ctx, st, client, monID, serviceName, action); err != nil {
+		return err
+	}
+
 	allDeps, err := st.ListDependencies()
 	if err != nil || len(allDeps) == 0 {
 		return nil
