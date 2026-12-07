@@ -23,6 +23,8 @@ func (m Model) View() string {
 		content = m.viewPicker()
 	case viewAdmin:
 		content = m.viewAdmin()
+	case viewDeps:
+		content = m.viewDeps()
 	default:
 		content = m.viewMain()
 	}
@@ -78,6 +80,7 @@ func (m Model) viewMain() string {
 		m.zones.Mark("btn-stop", btnSt(auth.PermServiceStop, m.theme.ButtonErr).Render(" ■ "+i18n.T("btn.stop")+" ")) + " " +
 		m.zones.Mark("btn-restart", btnSt(auth.PermServiceRestart, m.theme.ButtonPri).Render(" ↻ "+i18n.T("btn.restart")+" ")) + " " +
 		m.zones.Mark("btn-pick", btnSt(auth.PermConfigServices, m.theme.ButtonPri).Render(" ⚙ "+i18n.T("btn.services")+" ")) + " " +
+		m.zones.Mark("btn-deps", btnSt(auth.PermConfigDependencies, m.theme.ButtonPri).Render(" ⛓ "+i18n.T("btn.deps")+" ")) + " " +
 		m.zones.Mark("btn-refresh", m.theme.ButtonOff.Render(" ⟳ "+i18n.T("btn.refresh")+" ")) + " " +
 		m.zones.Mark("btn-filter", m.theme.ButtonOff.Render(" / "+i18n.T("btn.filter")+" "))
 	if m.principal.Can(auth.PermAdminUsers) {

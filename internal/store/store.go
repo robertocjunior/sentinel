@@ -115,7 +115,10 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	return s.migrateAuth()
+	if err := s.migrateAuth(); err != nil {
+		return err
+	}
+	return s.migrateDeps()
 }
 
 // ListServers returns all configured servers with decrypted credentials in memory.
@@ -218,7 +221,11 @@ func (s *Store) DeleteServer(id int64) error {
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.cleanupOrphanDeps()
+	return nil
 }
 
 // ListMonitored returns the selected services for a specific server.
@@ -291,7 +298,11 @@ func (s *Store) SetMonitored(serverID int64, services []MonitoredService) error 
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.cleanupOrphanDeps()
+	return nil
 }
 
 // LogAction records a service control action in the audit log.

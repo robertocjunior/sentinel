@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	zone "github.com/lrstanley/bubblezone"
 	"github.com/robertocjunior/sentinel/internal/auth"
+	"github.com/robertocjunior/sentinel/internal/deps"
 	"github.com/robertocjunior/sentinel/internal/i18n"
 	"github.com/robertocjunior/sentinel/internal/store"
 	"github.com/robertocjunior/sentinel/internal/ui"
@@ -30,6 +31,7 @@ const (
 	viewMain
 	viewPicker
 	viewAdmin
+	viewDeps
 )
 
 type modalKind int
@@ -95,6 +97,7 @@ type Model struct {
 	bootstrap bootstrapForm
 	login     loginForm
 	admin     adminState
+	deps      depsState
 
 	// Servers (-1 in selectedSrv means "All Servers" unified view)
 	servers       []store.Server
@@ -379,6 +382,21 @@ func (m Model) controlServiceCmd(opID int, srv store.Server, serviceName string,
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+
+		// Enforce cross-server / local dependency rules before executing WinRM action.
+		if depErr := deps.CheckAction(ctx, st, client, srv, serviceName, action); depErr != nil {
+			if st != nil {
+				st.LogAction(srv.ID, actor, serviceName, string(action), false, depErr.Error())
+			}
+			return actionDoneMsg{
+				opID:        opID,
+				serverID:    srv.ID,
+				serviceName: serviceName,
+				action:      action,
+				err:         depErr,
+			}
+		}
+
 		err := client.ControlService(ctx, srv, serviceName, action)
 		detail := "ok"
 		if err != nil {
@@ -520,6 +538,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updatePickerKey(msg)
 		case viewAdmin:
 			return m.updateAdminKey(msg)
+		case viewDeps:
+			return m.updateDepsKey(msg)
 		}
 		if m.modal != modalNone {
 			return m.updateModalKey(msg)
@@ -538,6 +558,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updatePickerMouse(msg)
 		case viewAdmin:
 			return m.updateAdminMouse(msg)
+		case viewDeps:
+			return m.updateDepsMouse(msg)
 		}
 		if m.modal != modalNone {
 			return m.updateModalMouse(msg)
@@ -751,6 +773,8 @@ func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "u":
 		return m.openAdmin(), nil
+	case "g":
+		return m.openDeps(), nil
 	case "a":
 		if !m.principal.Can(auth.PermConfigServers) {
 			m.statusMsg = i18n.T("auth.err.denied")
@@ -842,6 +866,8 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case m.zones.Get("btn-admin").InBounds(msg):
 		return m.openAdmin(), nil
+	case m.zones.Get("btn-deps").InBounds(msg):
+		return m.openDeps(), nil
 	case m.zones.Get("btn-logout").InBounds(msg):
 		return m.doLogout(), nil
 	case m.zones.Get("btn-refresh").InBounds(msg):
