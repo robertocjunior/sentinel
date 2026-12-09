@@ -15,55 +15,73 @@ const (
 	DefaultAccent   = "#3582BD"
 	DefaultSelected = "#1F4E73"
 	ColorMuted      = "#888888"
+	ColorDim        = "#5A5A5A"
 	ColorGood       = "#04B575"
 	ColorWarn       = "#E5C07B"
 	ColorErr        = "#FF5F5F"
 	ColorWhite      = "#FFFFFF"
-	ColorDarkBg     = "#333333"
-	ColorBorder     = "#444444"
+	ColorText       = "#E2E6EB"
+	ColorSubText    = "#9AA5B1"
+	ColorDarkBg     = "#2A2F36"
+	ColorBarBg      = "#1C2128"
+	ColorBorder     = "#3A414A"
 )
 
 // Theme holds lipgloss styles bound to a session renderer so colors render
 // accurately across concurrent SSH clients.
 type Theme struct {
-	R         *lipgloss.Renderer
-	Title     lipgloss.Style
-	Help      lipgloss.Style
-	Selected  lipgloss.Style
-	Hover     lipgloss.Style
-	Button    lipgloss.Style
-	ButtonPri lipgloss.Style
-	ButtonErr lipgloss.Style
-	ButtonOff lipgloss.Style
-	ErrStyle  lipgloss.Style
-	GoodStyle lipgloss.Style
-	WarnStyle lipgloss.Style
-	Muted     lipgloss.Style
-	Border    lipgloss.Style
-	BorderAct lipgloss.Style
+	R           *lipgloss.Renderer
+	Title       lipgloss.Style
+	TopBar      lipgloss.Style
+	SubBar      lipgloss.Style
+	PaneTitle   lipgloss.Style
+	PaneTitleOn lipgloss.Style
+	Help        lipgloss.Style
+	Selected    lipgloss.Style
+	SelectedDim lipgloss.Style
+	Hover       lipgloss.Style
+	Button      lipgloss.Style
+	ButtonPri   lipgloss.Style
+	ButtonErr   lipgloss.Style
+	ButtonOff   lipgloss.Style
+	ActionLink  lipgloss.Style
+	ErrStyle    lipgloss.Style
+	GoodStyle   lipgloss.Style
+	WarnStyle   lipgloss.Style
+	Muted       lipgloss.Style
+	Border      lipgloss.Style
+	BorderAct   lipgloss.Style
+	StatusBar   lipgloss.Style
 }
 
-// NewTheme builds a session-scoped Theme using navi's color palette.
+// NewTheme builds a session-scoped Theme using navi's clean color palette.
 func NewTheme(r *lipgloss.Renderer) Theme {
 	if r == nil {
 		r = lipgloss.DefaultRenderer()
 	}
 	return Theme{
-		R:         r,
-		Title:     r.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(DefaultAccent)).Padding(0, 1),
-		Help:      r.NewStyle().Foreground(lipgloss.Color(ColorMuted)),
-		Selected:  r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(DefaultSelected)).Bold(true),
-		Hover:     r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color("#2A3B4C")),
-		Button:    r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(ColorGood)).Padding(0, 1).Bold(true),
-		ButtonPri: r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(DefaultAccent)).Padding(0, 1).Bold(true),
-		ButtonErr: r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color("#B83B3B")).Padding(0, 1).Bold(true),
-		ButtonOff: r.NewStyle().Foreground(lipgloss.Color(ColorMuted)).Background(lipgloss.Color(ColorDarkBg)).Padding(0, 1),
-		ErrStyle:  r.NewStyle().Foreground(lipgloss.Color(ColorErr)).Bold(true),
-		GoodStyle: r.NewStyle().Foreground(lipgloss.Color(ColorGood)).Bold(true),
-		WarnStyle: r.NewStyle().Foreground(lipgloss.Color(ColorWarn)).Bold(true),
-		Muted:     r.NewStyle().Foreground(lipgloss.Color(ColorMuted)),
-		Border:    r.NewStyle().Foreground(lipgloss.Color(ColorBorder)),
-		BorderAct: r.NewStyle().Foreground(lipgloss.Color(DefaultAccent)),
+		R:           r,
+		Title:       r.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(DefaultAccent)).Padding(0, 1),
+		TopBar:      r.NewStyle().Foreground(lipgloss.Color(ColorText)).Background(lipgloss.Color(ColorBarBg)),
+		SubBar:      r.NewStyle().Foreground(lipgloss.Color(ColorSubText)),
+		PaneTitle:   r.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorMuted)),
+		PaneTitleOn: r.NewStyle().Bold(true).Foreground(lipgloss.Color(DefaultAccent)),
+		Help:        r.NewStyle().Foreground(lipgloss.Color(ColorMuted)),
+		Selected:    r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(DefaultSelected)).Bold(true),
+		SelectedDim: r.NewStyle().Foreground(lipgloss.Color(ColorText)).Background(lipgloss.Color("#25303C")),
+		Hover:       r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color("#2A3B4C")),
+		Button:      r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(ColorGood)).Padding(0, 1).Bold(true),
+		ButtonPri:   r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color(DefaultAccent)).Padding(0, 1).Bold(true),
+		ButtonErr:   r.NewStyle().Foreground(lipgloss.Color(ColorWhite)).Background(lipgloss.Color("#B83B3B")).Padding(0, 1).Bold(true),
+		ButtonOff:   r.NewStyle().Foreground(lipgloss.Color(ColorSubText)).Background(lipgloss.Color(ColorDarkBg)).Padding(0, 1),
+		ActionLink:  r.NewStyle().Foreground(lipgloss.Color(ColorSubText)).Padding(0, 1),
+		ErrStyle:    r.NewStyle().Foreground(lipgloss.Color(ColorErr)).Bold(true),
+		GoodStyle:   r.NewStyle().Foreground(lipgloss.Color(ColorGood)).Bold(true),
+		WarnStyle:   r.NewStyle().Foreground(lipgloss.Color(ColorWarn)).Bold(true),
+		Muted:       r.NewStyle().Foreground(lipgloss.Color(ColorMuted)),
+		Border:      r.NewStyle().Foreground(lipgloss.Color(ColorBorder)),
+		BorderAct:   r.NewStyle().Foreground(lipgloss.Color(DefaultAccent)),
+		StatusBar:   r.NewStyle().Foreground(lipgloss.Color(ColorSubText)).Background(lipgloss.Color(ColorBarBg)),
 	}
 }
 

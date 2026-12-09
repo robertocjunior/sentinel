@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/robertocjunior/sentinel/internal/auth"
 	"github.com/robertocjunior/sentinel/internal/i18n"
 	"github.com/robertocjunior/sentinel/internal/ui"
@@ -23,8 +24,6 @@ func (m Model) View() string {
 		content = m.viewPicker()
 	case viewAdmin:
 		content = m.viewAdmin()
-	case viewDeps:
-		content = m.viewDeps()
 	default:
 		content = m.viewMain()
 	}
@@ -33,69 +32,78 @@ func (m Model) View() string {
 
 func (m Model) viewMain() string {
 	r := m.theme.R
+	W := max(m.width, 40)
 
-	// 1. Top bar (navi style)
-	scopeInfo := " " + i18n.T("sidebar.all")
+	// 1. Clean TopBar (navi style: full-width dark bar, title + scope left, user + logout right)
+	scope := i18n.T("sidebar.all")
 	if m.selectedSrv >= 0 && m.selectedSrv < len(m.servers) {
 		srv := m.servers[m.selectedSrv]
-		proto := "http"
-		if srv.UseHTTPS {
-			proto = "https"
-		}
-		scopeInfo = fmt.Sprintf(" %s (%s://%s:%d | %s)",
-			ui.Sanitize(srv.DisplayLabel()),
-			proto,
-			ui.Sanitize(srv.Host),
-			srv.Port,
-			ui.Sanitize(srv.Username),
-		)
+		scope = fmt.Sprintf("%s (%s:%d)", ui.Sanitize(srv.DisplayLabel()), ui.Sanitize(srv.Host), srv.Port)
 	}
 	spin := ""
 	if m.loading {
 		frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋", "⠙"}
 		spin = " " + m.theme.GoodStyle.Render(frames[m.animFrame%len(frames)])
 	}
-	userTag := ""
+	leftTop := m.theme.Title.Render(" "+i18n.T("app.title")+" ") + spin + "  " +
+		r.NewStyle().Foreground(lipgloss.Color(ui.ColorText)).Background(lipgloss.Color(ui.ColorBarBg)).Render(scope)
+
+	userBadge := ""
 	if m.principal != nil {
 		role := strings.Join(m.principal.GroupNames, ",")
 		if m.principal.IsAdmin {
-			role = "ADMIN"
+			role = "admin"
 		} else if role == "" {
 			role = "-"
 		}
-		userTag = fmt.Sprintf("  [%s • %s]", ui.Sanitize(m.principal.Username), ui.Sanitize(role))
+		userBadge = r.NewStyle().Foreground(lipgloss.Color(ui.ColorSubText)).Background(lipgloss.Color(ui.ColorBarBg)).Render(
+			fmt.Sprintf("%s (%s)  ", ui.Sanitize(m.principal.Username), ui.Sanitize(role)),
+		)
 	}
-	header := m.theme.Title.Render(" "+i18n.T("app.title")+" ") + spin +
-		r.NewStyle().Foreground(lipgloss.Color("#CCCCCC")).Render(ui.Truncate(scopeInfo+userTag, max(m.width-16, 10)))
+	logoutLink := m.zones.Mark("btn-logout", r.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).Background(lipgloss.Color(ui.ColorBarBg)).Render("⏻ "+i18n.T("btn.logout")+" "))
+	rightTop := userBadge + logoutLink
 
-	// 2. Action toolbar (clickable via bubblezone, permission-aware)
-	btnSt := func(perm string, on lipgloss.Style) lipgloss.Style {
-		if m.principal.Can(perm) {
-			return on
-		}
-		return m.theme.ButtonOff
+	gap := max(W-ansi.StringWidth(leftTop)-ansi.StringWidth(rightTop), 1)
+	topBar := leftTop + m.theme.TopBar.Render(strings.Repeat(" ", gap)) + rightTop
+
+	// 2. Clean secondary header bar (filter input on left, subtle text links on right — no loud buttons)
+	var leftSub string
+	if m.filtering {
+		leftSub = " " + m.filterInput.View()
+	} else if m.filterInput.Value() != "" {
+		leftSub = " " + m.theme.WarnStyle.Render("/ "+ui.Sanitize(m.filterInput.Value())) + " " + m.theme.Muted.Render("(Esc)")
+	} else {
+		leftSub = " " + m.zones.Mark("btn-filter", m.theme.Muted.Render("/ "+i18n.T("btn.filter")+"..."))
 	}
-	toolbar := " " +
-		m.zones.Mark("btn-start", btnSt(auth.PermServiceStart, m.theme.Button).Render(" ▶ "+i18n.T("btn.start")+" ")) + " " +
-		m.zones.Mark("btn-stop", btnSt(auth.PermServiceStop, m.theme.ButtonErr).Render(" ■ "+i18n.T("btn.stop")+" ")) + " " +
-		m.zones.Mark("btn-restart", btnSt(auth.PermServiceRestart, m.theme.ButtonPri).Render(" ↻ "+i18n.T("btn.restart")+" ")) + " " +
-		m.zones.Mark("btn-pick", btnSt(auth.PermConfigServices, m.theme.ButtonPri).Render(" ⚙ "+i18n.T("btn.services")+" ")) + " " +
-		m.zones.Mark("btn-deps", btnSt(auth.PermConfigDependencies, m.theme.ButtonPri).Render(" ⛓ "+i18n.T("btn.deps")+" ")) + " " +
-		m.zones.Mark("btn-refresh", m.theme.ButtonOff.Render(" ⟳ "+i18n.T("btn.refresh")+" ")) + " " +
-		m.zones.Mark("btn-filter", m.theme.ButtonOff.Render(" / "+i18n.T("btn.filter")+" "))
+
+	var links []string
+	if m.principal.Can(auth.PermConfigServers) {
+		links = append(links, m.zones.Mark("srv-add", m.theme.ActionLink.Render("+ "+i18n.T("sidebar.add_short"))))
+	}
+	if m.principal.Can(auth.PermConfigServices) {
+		links = append(links, m.zones.Mark("btn-pick", m.theme.ActionLink.Render("⚙ "+i18n.T("btn.services"))))
+	}
+	if m.principal.Can(auth.PermConfigDependencies) {
+		links = append(links, m.zones.Mark("btn-deps", m.theme.ActionLink.Render("⛓ "+i18n.T("btn.deps"))))
+	}
 	if m.principal.Can(auth.PermAdminUsers) {
-		toolbar += " " + m.zones.Mark("btn-admin", m.theme.ButtonPri.Render(" 👥 "+i18n.T("btn.users")+" "))
+		links = append(links, m.zones.Mark("btn-admin", m.theme.ActionLink.Render("👥 "+i18n.T("btn.users"))))
 	}
-	toolbar += " " + m.zones.Mark("btn-help", m.theme.ButtonOff.Render(" ? "+i18n.T("btn.help")+" ")) +
-		" " + m.zones.Mark("btn-logout", m.theme.ButtonOff.Render(" ⏻ "+i18n.T("btn.logout")+" "))
+	links = append(links,
+		m.zones.Mark("btn-refresh", m.theme.ActionLink.Render("⟳ F5")),
+		m.zones.Mark("btn-help", m.theme.ActionLink.Render("? F1")),
+	)
+	rightSub := strings.Join(links, m.theme.Border.Render("·")) + " "
+	subGap := max(W-ansi.StringWidth(leftSub)-ansi.StringWidth(rightSub), 1)
+	subBar := leftSub + strings.Repeat(" ", subGap) + rightSub
 
-	// 3. Body: optional sidebar (hidden when width < 64, like navi hideSide) + unified dashboard table
-	showSide := m.width >= 64
+	// 3. Split body (Sidebar | Services Table) with explicit focus styling like navi
+	showSide := W >= 64
 	sideW := 0
 	if showSide {
-		sideW = min(24, max(18, m.width/4))
+		sideW = min(24, max(18, W/5))
 	}
-	mainW := m.width - sideW
+	mainW := W - sideW
 	if showSide {
 		mainW-- // vertical divider │
 	}
@@ -109,76 +117,96 @@ func (m Model) viewMain() string {
 	var body string
 	if showSide {
 		sidePane := m.renderSidebar(sideW, visRows+2)
-		dividerLines := make([]string, visRows+2)
 		divChar := m.theme.Border.Render("│")
-		for i := range dividerLines {
-			dividerLines[i] = divChar
+		divLines := make([]string, visRows+2)
+		for i := range divLines {
+			divLines[i] = divChar
 		}
-		body = lipgloss.JoinHorizontal(lipgloss.Top, sidePane, strings.Join(dividerLines, "\n"), mainPane)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, sidePane, strings.Join(divLines, "\n"), mainPane)
 	} else {
 		body = mainPane
 	}
 
-	// 4. Footer / filter / status
-	var footer string
-	if m.filtering {
-		footer = " " + m.filterInput.View()
-	} else if m.filterInput.Value() != "" {
-		footer = " " + m.theme.WarnStyle.Render(i18n.T("status.filter_active", "query", ui.Sanitize(m.filterInput.Value()), "count", len(m.filtered)))
-	} else if m.statusIsErr {
-		footer = " " + m.theme.ErrStyle.Render(ui.Truncate(m.statusMsg, max(m.width-2, 10)))
-	} else {
-		footer = " " + m.theme.GoodStyle.Render(ui.Truncate(m.statusMsg, max(m.width-2, 10)))
+	// 4. Footer (2 lines, navi style: StatusBar + Selected item details)
+	runningCnt := 0
+	for _, item := range m.filtered {
+		if strings.EqualFold(item.Service.Status, "Running") {
+			runningCnt++
+		}
 	}
-
-	helpBar := " " + m.theme.Help.Render(ui.Truncate(i18n.T("help.lines"), max(m.width-2, 10)))
-
-	screen := strings.Join([]string{header, toolbar, body, footer, helpBar}, "\n")
-
-	if m.modal != modalNone {
-		return m.renderModalOverlay()
+	rightStat := fmt.Sprintf(" %d %s • %d running ", len(m.filtered), strings.ToLower(i18n.T("btn.services")), runningCnt)
+	leftStatTxt := m.statusMsg
+	if leftStatTxt == "" {
+		leftStatTxt = i18n.T("status.hint_right_click")
 	}
-	return screen
+	leftStatSt := m.theme.StatusBar
+	if m.statusIsErr {
+		leftStatSt = r.NewStyle().Foreground(lipgloss.Color(ui.ColorErr)).Background(lipgloss.Color(ui.ColorBarBg)).Bold(true)
+	}
+	leftStat := leftStatSt.Render(" " + ui.Truncate(leftStatTxt, max(W-ansi.StringWidth(rightStat)-2, 10)))
+	rightStatRendered := m.theme.StatusBar.Render(rightStat)
+	statGap := max(W-ansi.StringWidth(leftStat)-ansi.StringWidth(rightStatRendered), 0)
+	statusBar := leftStat + m.theme.StatusBar.Render(strings.Repeat(" ", statGap)) + rightStatRendered
+
+	detailLine := " " + m.theme.Help.Render(ui.Truncate(m.buildDetailLine(), max(W-2, 10)))
+
+	base := strings.Join([]string{topBar, subBar, body, statusBar, detailLine}, "\n")
+
+	// 5. Floating overlays (preserved background, navi style)
+	switch m.modal {
+	case modalDeps:
+		return ui.OverlayCentered(base, m.renderDepsModalBox(), W, m.height)
+	case modalHelp, modalConfirmAction, modalConfirmDelServer:
+		return ui.OverlayCentered(base, m.renderModalBox(), W, m.height)
+	}
+	if m.menu != nil {
+		return ui.Overlay(base, m.renderContextMenuBox(), m.menu.x, m.menu.y, W, m.height)
+	}
+	return base
+}
+
+func (m Model) buildDetailLine() string {
+	if row, ok := m.currentRow(); ok {
+		return fmt.Sprintf("%s / %s  •  %s  •  %s  │  %s",
+			ui.Sanitize(row.Server.DisplayLabel()),
+			ui.Sanitize(row.Service.Name),
+			ui.Sanitize(row.Service.Status),
+			ui.Sanitize(row.Service.StartType),
+			i18n.T("status.hint_right_click"),
+		)
+	}
+	return i18n.T("help.lines")
 }
 
 func (m Model) renderSidebar(w, h int) string {
 	r := m.theme.R
+	titleSt := m.theme.PaneTitle
+	if m.focus == paneSidebar {
+		titleSt = m.theme.PaneTitleOn
+	}
+
 	lines := make([]string, 0, h)
-	lines = append(lines, r.NewStyle().Bold(true).Foreground(lipgloss.Color(ui.DefaultAccent)).Render(" "+ui.PadRight(i18n.T("sidebar.servers"), w-1)))
+	lines = append(lines, titleSt.Render(" "+ui.PadRight(i18n.T("sidebar.servers"), w-1)))
 	lines = append(lines, m.theme.Border.Render(strings.Repeat("─", w)))
 
-	// "All Servers" unified item
-	allRow := ui.PadRight(" ★ "+i18n.T("sidebar.all"), w)
-	if m.selectedSrv == -1 {
-		allRow = m.theme.Selected.Render(allRow)
-	} else {
-		allRow = r.NewStyle().Foreground(lipgloss.Color("#CCCCCC")).Render(allRow)
-	}
-	lines = append(lines, m.zones.Mark("srv-all", allRow))
-
-	for i, srv := range m.servers {
-		label := " " + ui.Sanitize(srv.DisplayLabel())
-		row := ui.PadRight(label, w)
-		if i == m.selectedSrv {
-			row = m.theme.Selected.Render(row)
-		} else {
-			row = r.NewStyle().Foreground(lipgloss.Color("#CCCCCC")).Render(row)
+	renderItem := func(zoneID, label string, selected bool) string {
+		if selected {
+			bar := r.NewStyle().Foreground(lipgloss.Color(ui.DefaultAccent)).Background(lipgloss.Color(ui.DefaultSelected)).Render("▌")
+			st := m.theme.Selected
+			if m.focus != paneSidebar {
+				bar = r.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).Background(lipgloss.Color("#25303C")).Render("▌")
+				st = m.theme.SelectedDim
+			}
+			return m.zones.Mark(zoneID, bar+st.Render(ui.PadRight(" "+label, w-1)))
 		}
-		lines = append(lines, m.zones.Mark(fmt.Sprintf("srv-%d", i), row))
+		return m.zones.Mark(zoneID, r.NewStyle().Foreground(lipgloss.Color(ui.ColorSubText)).Render(ui.PadRight("  "+label, w)))
 	}
 
-	// Fill remaining height before action buttons
-	for len(lines) < h-3 {
-		lines = append(lines, strings.Repeat(" ", w))
+	lines = append(lines, renderItem("srv-all", "★ "+i18n.T("sidebar.all"), m.selectedSrv == -1))
+	for i, srv := range m.servers {
+		lines = append(lines, renderItem(fmt.Sprintf("srv-%d", i), ui.Sanitize(srv.DisplayLabel()), i == m.selectedSrv))
 	}
 
-	if m.principal.Can(auth.PermConfigServers) {
-		addBtn := m.zones.Mark("srv-add", m.theme.ButtonPri.Render(ui.Truncate(i18n.T("sidebar.add"), max(w-2, 4))))
-		editBtn := m.zones.Mark("srv-edit", m.theme.ButtonOff.Render(i18n.T("sidebar.edit")))
-		delBtn := m.zones.Mark("srv-del", m.theme.ButtonOff.Render(i18n.T("sidebar.del")))
-		lines = append(lines, " "+addBtn)
-		lines = append(lines, " "+editBtn+" "+delBtn)
-	}
 	for len(lines) < h {
 		lines = append(lines, strings.Repeat(" ", w))
 	}
@@ -189,9 +217,9 @@ func (m Model) renderDashboardPane(w, visRows int) string {
 	r := m.theme.R
 
 	colServer := 16
-	colStatus := 12
+	colStatus := 13
 	colStart := 10
-	rem := w - colServer - colStatus - colStart - 5
+	rem := w - colServer - colStatus - colStart - 6
 	if rem < 16 {
 		rem = 16
 	}
@@ -204,8 +232,11 @@ func (m Model) renderDashboardPane(w, visRows int) string {
 		colDisp = 6
 	}
 
-	hdrStyle := r.NewStyle().Bold(true).Foreground(lipgloss.Color(ui.DefaultAccent))
-	hdr := fmt.Sprintf(" %s %s %s %s %s",
+	hdrStyle := m.theme.PaneTitle
+	if m.focus == paneServices {
+		hdrStyle = m.theme.PaneTitleOn
+	}
+	hdr := fmt.Sprintf("  %s %s %s %s %s",
 		ui.PadRight(i18n.T("col.server"), colServer),
 		ui.PadRight(i18n.T("col.name"), colName),
 		ui.PadRight(i18n.T("col.display"), colDisp),
@@ -214,7 +245,7 @@ func (m Model) renderDashboardPane(w, visRows int) string {
 	)
 
 	lines := make([]string, 0, visRows+2)
-	lines = append(lines, hdrStyle.Render(ui.Truncate(hdr, w)))
+	lines = append(lines, hdrStyle.Render(ui.PadRight(ui.Truncate(hdr, w), w)))
 	lines = append(lines, m.theme.Border.Render(strings.Repeat("─", w)))
 
 	if len(m.filtered) == 0 {
@@ -222,7 +253,7 @@ func (m Model) renderDashboardPane(w, visRows int) string {
 		if m.loading {
 			msg = i18n.T("status.loading_dashboard", "count", len(m.rows))
 		}
-		lines = append(lines, " "+m.theme.Muted.Render(ui.Truncate(msg, max(w-2, 4))))
+		lines = append(lines, "  "+m.theme.Muted.Render(ui.Truncate(msg, max(w-3, 4))))
 		for len(lines) < visRows+2 {
 			lines = append(lines, strings.Repeat(" ", w))
 		}
@@ -240,28 +271,42 @@ func (m Model) renderDashboardPane(w, visRows int) string {
 		name := ui.PadRight(ui.Sanitize(item.Service.Name), colName)
 		disp := ui.PadRight(ui.Sanitize(item.Service.DisplayName), colDisp)
 		stRaw := ui.Sanitize(item.Service.Status)
-		stPad := ui.PadRight(stRaw, colStatus)
 		startType := ui.PadRight(ui.Sanitize(item.Service.StartType), colStart)
+
+		var icon string
+		var stStyle lipgloss.Style
+		switch strings.ToLower(stRaw) {
+		case "running":
+			icon = "● "
+			stStyle = m.theme.GoodStyle
+		case "stopped":
+			icon = "○ "
+			stStyle = m.theme.ErrStyle
+		case "offline", "notfound":
+			icon = "✕ "
+			stStyle = m.theme.ErrStyle
+		default:
+			icon = "◐ "
+			stStyle = m.theme.WarnStyle
+		}
+		stText := ui.PadRight(icon+stRaw, colStatus)
 
 		var row string
 		if idx == m.cursor {
-			line := fmt.Sprintf(" %s %s %s %s %s", srvCol, name, disp, stPad, startType)
-			row = m.theme.Selected.Render(ui.PadRight(line, w))
-		} else {
-			var stStyled string
-			switch strings.ToLower(stRaw) {
-			case "running":
-				stStyled = m.theme.GoodStyle.Render(stPad)
-			case "stopped", "offline", "notfound":
-				stStyled = m.theme.ErrStyle.Render(stPad)
-			default:
-				stStyled = m.theme.WarnStyle.Render(stPad)
+			line := fmt.Sprintf(" %s %s %s %s %s", srvCol, name, disp, stText, startType)
+			if m.focus == paneServices {
+				bar := r.NewStyle().Foreground(lipgloss.Color(ui.DefaultAccent)).Background(lipgloss.Color(ui.DefaultSelected)).Render("▌")
+				row = bar + m.theme.Selected.Render(ui.PadRight(ui.Truncate(line, w-1), w-1))
+			} else {
+				bar := r.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).Background(lipgloss.Color("#25303C")).Render("▌")
+				row = bar + m.theme.SelectedDim.Render(ui.PadRight(ui.Truncate(line, w-1), w-1))
 			}
-			row = fmt.Sprintf(" %s %s %s %s %s",
-				r.NewStyle().Foreground(lipgloss.Color(ui.DefaultAccent)).Render(srvCol),
-				r.NewStyle().Foreground(lipgloss.Color("#EEEEEE")).Render(name),
-				r.NewStyle().Foreground(lipgloss.Color("#BBBBBB")).Render(disp),
-				stStyled,
+		} else {
+			row = fmt.Sprintf("  %s %s %s %s %s",
+				r.NewStyle().Foreground(lipgloss.Color(ui.ColorSubText)).Render(srvCol),
+				r.NewStyle().Foreground(lipgloss.Color(ui.ColorText)).Render(name),
+				r.NewStyle().Foreground(lipgloss.Color(ui.ColorMuted)).Render(disp),
+				stStyle.Render(stText),
 				m.theme.Muted.Render(startType),
 			)
 		}
@@ -271,7 +316,7 @@ func (m Model) renderDashboardPane(w, visRows int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m Model) renderModalOverlay() string {
+func (m Model) renderModalBox() string {
 	r := m.theme.R
 	var box string
 
@@ -280,13 +325,14 @@ func (m Model) renderModalOverlay() string {
 		body := strings.Join([]string{
 			m.theme.Title.Render(" " + i18n.T("help.title") + " "),
 			"",
-			r.NewStyle().Foreground(lipgloss.Color("#EEEEEE")).Render(i18n.T("help.lines")),
+			r.NewStyle().Foreground(lipgloss.Color(ui.ColorText)).Render(i18n.T("help.lines")),
 			"",
 			m.theme.Muted.Render(i18n.T("help.close")),
 		}, "\n")
 		box = r.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color(ui.DefaultAccent)).
+			Background(lipgloss.Color("#161B22")).
 			Width(min(72, max(m.width-6, 30))).
 			Padding(1, 2).
 			Render(body)
@@ -309,6 +355,7 @@ func (m Model) renderModalOverlay() string {
 		box = r.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color(ui.ColorWarn)).
+			Background(lipgloss.Color("#161B22")).
 			Width(min(58, max(m.width-6, 30))).
 			Padding(1, 2).
 			Render(body)
@@ -331,10 +378,11 @@ func (m Model) renderModalOverlay() string {
 		box = r.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color(ui.ColorErr)).
+			Background(lipgloss.Color("#161B22")).
 			Width(min(54, max(m.width-6, 30))).
 			Padding(1, 2).
 			Render(body)
 	}
 
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
+	return box
 }

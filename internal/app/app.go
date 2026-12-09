@@ -31,7 +31,13 @@ const (
 	viewMain
 	viewPicker
 	viewAdmin
-	viewDeps
+)
+
+type paneFocus int
+
+const (
+	paneServices paneFocus = iota
+	paneSidebar
 )
 
 type modalKind int
@@ -41,6 +47,7 @@ const (
 	modalConfirmAction
 	modalConfirmDelServer
 	modalHelp
+	modalDeps
 )
 
 type tickMsg time.Time
@@ -106,6 +113,8 @@ type Model struct {
 	hasCancelForm bool
 
 	// Main dashboard (monitored services only)
+	focus    paneFocus
+	menu     *contextMenu
 	rows     []dashboardRow
 	filtered []dashboardRow
 	cursor   int
@@ -538,7 +547,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updatePickerKey(msg)
 		case viewAdmin:
 			return m.updateAdminKey(msg)
-		case viewDeps:
+		}
+		if m.menu != nil {
+			return m.updateMenuKey(msg)
+		}
+		if m.modal == modalDeps {
 			return m.updateDepsKey(msg)
 		}
 		if m.modal != modalNone {
@@ -558,7 +571,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updatePickerMouse(msg)
 		case viewAdmin:
 			return m.updateAdminMouse(msg)
-		case viewDeps:
+		}
+		if m.menu != nil {
+			return m.updateMenuMouse(msg)
+		}
+		if m.modal == modalDeps {
 			return m.updateDepsMouse(msg)
 		}
 		if m.modal != modalNone {
@@ -721,12 +738,41 @@ func (m Model) updateMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg.String() {
+	case "tab":
+		if m.focus == paneServices {
+			m.focus = paneSidebar
+		} else {
+			m.focus = paneServices
+		}
+	case "enter":
+		if m.focus == paneServices {
+			return m.openServiceContextMenu(min(m.width/3, 30), min(m.cursor-m.offset+4, m.height-10)), nil
+		}
+		return m.openServerContextMenu(6, min(m.selectedSrv+5, m.height-10)), nil
 	case "up", "k":
+		if m.focus == paneSidebar {
+			if m.selectedSrv > -1 {
+				m.selectedSrv--
+				m.cursor = 0
+				m.offset = 0
+				return m.triggerDashboardRefresh()
+			}
+			return m, nil
+		}
 		if m.cursor > 0 {
 			m.cursor--
 			m.clampCursor()
 		}
 	case "down", "j":
+		if m.focus == paneSidebar {
+			if m.selectedSrv < len(m.servers)-1 {
+				m.selectedSrv++
+				m.cursor = 0
+				m.offset = 0
+				return m.triggerDashboardRefresh()
+			}
+			return m, nil
+		}
 		if m.cursor < len(m.filtered)-1 {
 			m.cursor++
 			m.clampCursor()
@@ -842,18 +888,40 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+	if msg.Action != tea.MouseActionPress {
 		return m, nil
 	}
 
-	// Toolbar buttons
+	// Right-click opens context menu on service row or sidebar server (navi style)
+	if msg.Button == tea.MouseButtonRight {
+		vis := m.listVisibleRows()
+		for i := 0; i < vis; i++ {
+			idx := m.offset + i
+			if idx >= len(m.filtered) {
+				break
+			}
+			if m.zones.Get(fmt.Sprintf("svc-%d", idx)).InBounds(msg) {
+				m.focus = paneServices
+				m.cursor = idx
+				return m.openServiceContextMenu(msg.X, msg.Y), nil
+			}
+		}
+		for i := range m.servers {
+			if m.zones.Get(fmt.Sprintf("srv-%d", i)).InBounds(msg) {
+				m.focus = paneSidebar
+				m.selectedSrv = i
+				return m.openServerContextMenu(msg.X, msg.Y), nil
+			}
+		}
+		return m, nil
+	}
+
+	if msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+
+	// Header subtle action links
 	switch {
-	case m.zones.Get("btn-start").InBounds(msg):
-		return m.requestServiceAction(winrm.ActionStart)
-	case m.zones.Get("btn-stop").InBounds(msg):
-		return m.requestServiceAction(winrm.ActionStop)
-	case m.zones.Get("btn-restart").InBounds(msg):
-		return m.requestServiceAction(winrm.ActionRestart)
 	case m.zones.Get("btn-pick").InBounds(msg):
 		if !m.principal.Can(auth.PermConfigServices) {
 			m.statusMsg = i18n.T("auth.err.denied")
@@ -880,6 +948,7 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.modal = modalHelp
 		return m, nil
 	case m.zones.Get("srv-all").InBounds(msg):
+		m.focus = paneSidebar
 		if m.selectedSrv != -1 {
 			m.selectedSrv = -1
 			m.cursor = 0
@@ -897,33 +966,12 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.setup = newSetupForm(m.theme, nil)
 		m.hasCancelForm = true
 		return m, nil
-	case m.zones.Get("srv-edit").InBounds(msg):
-		if !m.principal.Can(auth.PermConfigServers) {
-			m.statusMsg = i18n.T("auth.err.denied")
-			m.statusIsErr = true
-			return m, nil
-		}
-		if srv, ok := m.activeServerForEdit(); ok {
-			m.mode = viewSetup
-			m.setup = newSetupForm(m.theme, &srv)
-			m.hasCancelForm = true
-		}
-		return m, nil
-	case m.zones.Get("srv-del").InBounds(msg):
-		if !m.principal.Can(auth.PermConfigServers) {
-			m.statusMsg = i18n.T("auth.err.denied")
-			m.statusIsErr = true
-			return m, nil
-		}
-		if _, ok := m.activeServerForEdit(); ok {
-			m.modal = modalConfirmDelServer
-		}
-		return m, nil
 	}
 
 	// Sidebar server selection
 	for i := range m.servers {
 		if m.zones.Get(fmt.Sprintf("srv-%d", i)).InBounds(msg) {
+			m.focus = paneSidebar
 			if i != m.selectedSrv {
 				m.selectedSrv = i
 				m.cursor = 0
@@ -942,6 +990,7 @@ func (m Model) updateMainMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			break
 		}
 		if m.zones.Get(fmt.Sprintf("svc-%d", idx)).InBounds(msg) {
+			m.focus = paneServices
 			m.cursor = idx
 			return m, nil
 		}
